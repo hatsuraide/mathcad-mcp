@@ -2,9 +2,9 @@
 // its COM automation server (ProgID MathcadPrime.Application), plus a direct
 // .mcdx/.mctx package reader that needs no running Mathcad.
 //
-// Runs as a Windows .NET 8 console app inside a Wine prefix (launched by the
-// bin/mathcad-mcp wrapper), so COM activation, path mapping and the Mathcad
-// process live in the same Wine session. Compiles on Linux with
+// Runs as a Windows .NET 8 console app inside a Wine prefix (started by a small
+// launcher script), so COM activation, path mapping and the Mathcad process
+// live in the same Wine session. Compiles on Linux with
 // EnableWindowsTargeting; the install directory can be overridden with
 // MATHCAD_INSTALL_DIR.
 //

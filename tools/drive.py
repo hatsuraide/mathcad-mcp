@@ -2,13 +2,14 @@
 # Walks the MCP surface over stdio: direct mcdx readers, then status -> launch
 # -> open -> recalc -> set/get/matrix/batch -> events -> visible -> open_ex
 # -> save_as -> close -> quit, then a stale-RCW recovery check.
-# usage: MATHCAD_MCP=/path/to/bin/mathcad-mcp python3 tools/drive.py
+# usage: MATHCAD_MCP=/path/to/launcher python3 tools/drive.py
 # (Mathcad may be running or not; the script launches it if needed)
 import json, os, queue, shutil, subprocess, sys, threading, time
 
 # launcher on PATH, or point MATHCAD_MCP at it
 CMD = [os.environ.get("MATHCAD_MCP", "mathcad-mcp")]
-TEST_SRC = "/tmp/mcp-test/test.mcdx"
+# point this at any small .mcdx you can copy around
+TEST_SRC = os.environ.get("MATHCAD_TEST_MCDX", "/tmp/mcp-test/test.mcdx")
 if not os.path.exists(TEST_SRC):
     sys.exit("missing " + TEST_SRC)
 

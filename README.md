@@ -5,16 +5,12 @@ and reads `.mcdx` / `.mctx` packages directly without a running Mathcad.
 
 It runs as a Windows .NET 8 console app inside a Wine prefix, so it shares the
 prefix, the COM registration (`MathcadPrime.Application`) and the Mathcad
-process with the rest of the tooling around it. The MCP client on the Linux
-side just spawns `bin/mathcad-mcp`; JSON-RPC goes over stdio.
-
-`$MATHCAD_HOME` below stands for whatever directory holds your Mathcad tooling
-(`bin/` launchers, `wineprefix/`, logs). Adjust it to your layout; nothing in
-the code assumes a particular one.
+process. The MCP client on the host side spawns a small launcher script of
+your own; JSON-RPC goes over stdio.
 
 ```
 client (opencode / Claude Desktop)
-  └─ $MATHCAD_HOME/bin/mathcad-mcp         # wine dotnet.exe MathcadMcp.dll
+  └─ launcher script (yours)               # wine "C:\Program Files\dotnet\dotnet.exe" MathcadMcp.dll
        ├─ COM: MathcadPrime.Application     # MathcadPrime.exe (GUI, already running or launched here)
        └─ direct zip/XML reader              # .mcdx/.mctx, works with Mathcad stopped
 ```
@@ -227,18 +223,23 @@ Parses `mathcad/result.xml` (namespace `result10`) and returns one entry per
 
 ```sh
 dotnet build -c Release MathcadMcp.csproj
-cp bin/Release/net8.0-windows/* \
-   $MATHCAD_HOME/wineprefix/drive_c/Program\ Files/mathcad-mcp/
+# copy into the prefix:  $WINEPREFIX/drive_c/Program Files/mathcad-mcp/
 ```
 
-`$MATHCAD_HOME/bin/mathcad-mcp` is the launcher:
+Then point a launcher script at it — MCP clients cannot use an environment of
+their own, so the script carries `WINEPREFIX`:
 
 ```sh
-. "$MATHCAD_HOME/bin/_wine_env"
-_mc_ovr='msvcp140,msvcp140_1,msvcp140_2,vcruntime140,vcruntime140_1,concrt140=n,b;xpsprint=n,b'
-export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}$_mc_ovr"
-exec wine "C:\Program Files\dotnet\dotnet.exe" "C:\Program Files\mathcad-mcp\MathcadMcp.dll" "$@"
+#!/usr/bin/env bash
+export WINEPREFIX="$HOME/.wine-mathcad"     # your prefix
+export WINEDEBUG=${WINEDEBUG:--all}
+exec wine "C:\Program Files\dotnet\dotnet.exe" \
+          "C:\Program Files\mathcad-mcp\MathcadMcp.dll" "$@"
 ```
+
+If your Mathcad setup needs DLL overrides for calculations (the MSVC runtime
+that ships with Mathcad instead of Wine's builtin), export them here the same
+way the app's own launcher does.
 
 Client config (opencode):
 
@@ -247,7 +248,7 @@ Client config (opencode):
   "mcp": {
     "mathcad": {
       "type": "local",
-      "command": ["/absolute/path/to/bin/mathcad-mcp"],
+      "command": ["/absolute/path/to/mathcad-mcp-launcher"],
       "enabled": true
     }
   }
