@@ -2,14 +2,18 @@
 
 MCP server that drives **Mathcad Prime 12** through its COM automation server.
 
-It runs as a Windows .NET 8 console app inside the existing Wine prefix, so it
-shares the prefix, the COM registration (`MathcadPrime.Application`) and the
-Mathcad process with the rest of the `$MATHCAD_HOME` setup. The MCP client
-on the Linux side just spawns `bin/mathcad-mcp`; JSON-RPC goes over stdio.
+It runs as a Windows .NET 8 console app inside a Wine prefix, so it shares the
+prefix, the COM registration (`MathcadPrime.Application`) and the Mathcad
+process with the rest of the tooling around it. The MCP client on the Linux
+side just spawns `bin/mathcad-mcp`; JSON-RPC goes over stdio.
+
+`$MATHCAD_HOME` below stands for whatever directory holds your Mathcad tooling
+(`bin/` launchers, `wineprefix/`, logs). Adjust it to your layout; nothing in
+the code assumes a particular one.
 
 ```
 client (opencode / Claude Desktop)
-  └─ $MATHCAD_HOME/bin/mathcad-mcp        # wine dotnet.exe MathcadMcp.dll
+  └─ $MATHCAD_HOME/bin/mathcad-mcp         # wine dotnet.exe MathcadMcp.dll
        └─ COM: MathcadPrime.Application        # MathcadPrime.exe (GUI, already running or launched here)
 ```
 
@@ -70,12 +74,15 @@ Client config (opencode):
   "mcp": {
     "mathcad": {
       "type": "local",
-      "command": ["$MATHCAD_HOME/bin/mathcad-mcp"],
+      "command": ["/absolute/path/to/bin/mathcad-mcp"],
       "enabled": true
     }
   }
 }
 ```
+
+MCP clients do not expand `~` or environment variables in `command`, so give it
+the absolute path of the launcher.
 
 Claude Desktop uses `"mcpServers": { "mathcad": { "command": "...", "args": [] } }`.
 

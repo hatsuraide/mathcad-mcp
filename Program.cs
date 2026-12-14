@@ -1,10 +1,11 @@
 // MathcadMcp — MCP (stdio, JSON-RPC 2.0) server that drives Mathcad Prime through
 // its COM automation server (ProgID MathcadPrime.Application).
 //
-// Built for the Wine prefix at $MATHCAD_HOME/wineprefix: the server runs as a
-// Windows .NET 8 console app inside the prefix (launched by bin/mathcad-mcp), so
-// COM activation, path mapping and the Mathcad process live in the same Wine
-// session. Compiles on Linux with EnableWindowsTargeting.
+// Runs as a Windows .NET 8 console app inside a Wine prefix (launched by the
+// bin/mathcad-mcp wrapper), so COM activation, path mapping and the Mathcad
+// process live in the same Wine session. Compiles on Linux with
+// EnableWindowsTargeting; the install directory can be overridden with
+// MATHCAD_INSTALL_DIR.
 //
 // Protocol: newline-delimited JSON on stdin/stdout, one message per line.
 // Everything diagnostic goes to stderr so stdout stays a clean MCP stream.

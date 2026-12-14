@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # Walks the MCP surface over stdio: status -> launch -> open -> recalc -> ... -> quit.
-# usage: python3 tools/drive.py   (Mathcad may be running or not)
-import json, queue, subprocess, sys, threading, time
+# usage: MATHCAD_MCP=/path/to/bin/mathcad-mcp python3 tools/drive.py
+# (Mathcad may be running or not; the script launches it if needed)
+import json, os, queue, subprocess, sys, threading, time
 
-CMD = ["$MATHCAD_HOME/bin/mathcad-mcp"]
+# launcher on PATH, or point MATHCAD_MCP at it
+CMD = [os.environ.get("MATHCAD_MCP", "mathcad-mcp")]
 
 proc = subprocess.Popen(CMD, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         stderr=open("/tmp/mcp-drive.err", "w"), text=True, bufsize=1)
