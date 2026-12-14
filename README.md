@@ -32,16 +32,18 @@ CLSID `{A00E8B95-D415-433F-A04E-D298A54A7BB7}`, LocalServer32
 | --- | --- |
 | `mathcad_status` | running?, pid, version, open worksheet count, visibility, active worksheet |
 | `mathcad_launch` | start Mathcad (GUI) if needed, wait for the main window and COM, attach |
-| `mathcad_quit` | close every worksheet with the save option, request clean exit, force-kill only if needed |
+| `mathcad_quit` | close every worksheet with the save option, request clean exit, force-kill only if needed; reports `closed`, `close_failures`, `graceful`, `forced_kill` and refuses to force-kill when a close failed |
 | `mathcad_kill` | force-terminate Mathcad (process tree) |
 | `mathcad_visible` | get or set `Application.Visible` (`{visible?: bool}`) |
 | `mathcad_active_worksheet` | info about `Application.ActiveWorksheet` (or `{"active":null}`) |
-| `mathcad_close_all` | `Application.CloseAll(save)` |
-| `mathcad_open` | open a worksheet, or create a new one (empty path) |
+| `mathcad_close_all` | close every worksheet (`save` defaults `discard`); closes the leftover blank sheet too, returns `{ok, closed, remaining}` |
+| `mathcad_open` | open a worksheet, or create a new one (empty path); returns worksheet info incl. `active` |
 | `mathcad_open_ex` | open with `OpenEx` + `WorksheetReadonlyOptions` (see below) |
-| `mathcad_list_worksheets` | index, name, title, full path, modified/readOnly, working dir, tab name, closing prompt, displayed path, calculation timeout |
+| `mathcad_list_worksheets` | index, name, title, full path, modified/readOnly, `active`, working dir, tab name, closing prompt, displayed path, calculation timeout |
+| `mathcad_workspace_create` | create a new worksheet, optionally save to `path`, set `title` (default file name or `Untitled`), returns `{index, name, fullName, title, active}` |
+| `mathcad_help` | return a short cheat sheet (`{"help": "..."}`) of tools, defaults and workflow |
 | `mathcad_activate` | bring a worksheet forward |
-| `mathcad_close` | close one worksheet (`save`, `prompt`, `discard`) |
+| `mathcad_close` | close one worksheet (`save`, `prompt`, `discard`; default `discard`) |
 | `mathcad_save` / `mathcad_save_as` | save in place / under a new path |
 | `mathcad_recalculate` | `Worksheet.Synchronize()` — full recalculation |
 | `mathcad_pause` / `mathcad_resume` | pause / resume calculation |
@@ -83,11 +85,36 @@ CLSID `{A00E8B95-D415-433F-A04E-D298A54A7BB7}`, LocalServer32
 
 Every tool that takes a worksheet accepts either:
 
-* `index` — **0-based** (`Worksheets.Item(0)` is the first sheet; default `1`
-  when omitted, for compatibility with the original tools), or
-* `worksheet` — a worksheet name or full path, matched case-insensitively
-  against `Name` and `FullName`. Linux paths are mapped to `Z:\...` before
-  comparison, so `/tmp/x/foo.mcdx` matches `Z:\tmp\x\foo.mcdx`.
+* `index` — **0-based** (`Worksheets.Item(0)` is the first sheet), or
+* `worksheet` — a worksheet name or full path, matched case-insensitively.
+  An argument containing a path separator (or a drive letter) must match the
+  full path; a bare name matches `Name` or the file name/stem and errors as
+  ambiguous when two open sheets share it. Linux paths are mapped to `Z:\...`
+  before comparison, so `/tmp/x/foo.mcdx` matches `Z:\tmp\x\foo.mcdx`.
+
+When both `index` and `worksheet` are omitted, the tool acts on the **active
+worksheet** (`Application.ActiveWorksheet`); if none is active it returns a
+clear error. `mathcad_list_worksheets` and `mathcad_status` report `active`
+on each worksheet.
+
+### Typical agent workflow
+
+1. `mathcad_workspace_create {path?, title?}` — new worksheet, optional save, title.
+2. Set values (`mathcad_set_value`, `mathcad_set_values`, ...); alias tools need
+   Input Control / Output Control regions, discover them with `mathcad_inputs`
+   / `mathcad_outputs`.
+3. `mathcad_recalculate` (omitting the index acts on the active sheet).
+4. Read outputs (`mathcad_get_value`, `mathcad_get_matrix`, ...).
+5. `mathcad_save` / `mathcad_save_as`, then `mathcad_close` (defaults to
+   `save:"discard"`).
+6. `mathcad_help` gives the same cheat sheet in-band.
+
+### Paths
+
+Linux paths are mapped to `Z:\...` automatically. Forward slashes in Windows
+paths are normalized to backslashes, `~` expands to the host home mapped under
+`Z:`, and relative paths resolve against the server process working directory.
+`mathcad_open` / `mathcad_open_ex` reject a missing file before calling COM.
 
 ## OpenEx options
 
@@ -126,22 +153,45 @@ marshalled into JSON.
   Mathcad and it was relaunched) it logs the failure, drops the RCW and
   reattaches. This was exercised end to end by closing Mathcad from outside
   and relaunching through the same server process.
-* `mathcad_quit` closes worksheets with the requested save option, then posts
-  `WM_CLOSE` to the main window so Mathcad can unregister COM cleanly; only if
-  it has not exited after ~20 s does it force-kill the process tree.
-* COM exceptions never crash the server: tool calls return `isError: true`
-  with the exception message.
-* **Per-call COM timeout is not implemented.** A COM call that hangs inside
-  Mathcad can still block the stdio loop until Mathcad answers or the client
-  kills the server. `mathcad_set_values` exposes `timeout_seconds` to
-  `ValuesSetter.SetValues` (-1 = indefinite, default), and worksheets have
-  `DefaultCalculationTimeout`, but there is no worker-thread timeout wrapper
-  around arbitrary COM calls.
+* `mathcad_quit` closes worksheets with the requested save option, restores
+  `Visible` if needed, then posts `WM_CLOSE` to the main window so Mathcad can
+  unregister COM cleanly; only if it has not exited after ~20 s does it
+  force-kill the process tree. If any worksheet close failed or worksheets
+  remain open (for example a pending prompt), it returns `ok:false` with
+  `close_failures`/`remaining` and does **not** force-kill.
+* COM exceptions never crash the server: `TargetInvocationException` is
+  unwrapped, COM `HRESULT`s are included, and tool calls return `isError: true`
+  with the JSON payload carrying `ok:false`, `error` or a nonzero `error_code`.
+* Tool calls run on a dedicated worker thread with a finite default timeout
+  (180 s; `mathcad_launch` adds its `timeout_seconds`) so `ping` and
+  notifications still get answered while a COM call is slow. A timed-out call
+  returns `isError:true`; the COM operation itself cannot be interrupted.
+  `mathcad_set_values` has `timeout_seconds` default 10 (-1 waits indefinitely).
+* **Event reset:** stopping/relaunching/killing disables the sink and clears the
+  event queue; subscribing again while already subscribed is a no-op.
 * **Matrix late binding:** the Matrix proxy's COM type info trips the C#
   dynamic binder under Wine (`TYPE_E_ELEMENTNOTFOUND` in
   `ITypeInfo.GetFuncDesc`), so matrix property/method calls use reflection
-  `InvokeMember` on the COM object instead of `dynamic`. All other objects use
-  normal dynamic dispatch.
+  `InvokeMember` on the COM object instead of `dynamic`. `GetMatrixElement`'s
+  third parameter is by-ref and is invoked with a `ParameterModifier`. All
+  other objects use normal dynamic dispatch.
+
+## Protocol behaviour
+
+stdout carries newline-delimited JSON-RPC 2.0 only; diagnostics go to stderr.
+Nothing is stripped or rewritten on stdout.
+
+* Parse errors get `-32700` with `id: null`; batches, non-object JSON and a
+  missing/non-string `method` get `-32600` (echoing `id` when present).
+* Unknown methods, including undeclared `resources/list` / `prompts/list`, get
+  `-32601`. Unknown tools, non-object `arguments`, wrong argument types and
+  non-integral integers for integer parameters get `-32602`.
+* Notifications (no `id`) never get a reply. String and numeric ids are echoed
+  as sent.
+* Tool-level failures are normal results with `isError: true` whenever the
+  payload says `ok:false`, carries `error`, or has a nonzero `error_code`.
+* `initialize` negotiates `protocolVersion` against the supported list
+  (`2024-11-05`, `2025-03-26`, `2025-06-18`).
 
 ## Direct `.mcdx` / `.mctx` reader
 
@@ -264,33 +314,31 @@ Claude Desktop uses `"mcpServers": { "mathcad": { "command": "...", "args": [] }
 
 `tools/drive.py` walks the whole surface through stdio. Point it at any small
 worksheet you can copy around (`MATHCAD_TEST_MCDX=/path/to/test.mcdx`); it
-copies that to scratch files under `/tmp/mcp-test/`. Result of the last run
-(39 tools, 0 failures):
+copies that to scratch files under `/tmp/mcp-test/`. For the external-relaunch
+stale-RCW check set `MATHCAD_LAUNCH_CMD` (or `WINEPREFIX` + `MATHCAD_EXE`); the
+stale and hidden-window checks need `xdotool` and `DISPLAY`, and the script can
+force-kill Mathcad as a fallback. Last run (41 tools, 125 checks, 0 failures):
 
 ```
-tools/list              39 tools, all schemas parse
-mcdx_info               entries, core, calculation, 15 regions, 14 results (Mathcad stopped)
-mcdx_regions            15 regions; T(t) render, text, t_max label, xyPlot parsed
-mcdx_results            14 resultData: values, engineErrors, trace, region refs
-launch                  ok, 12.0.0.1, 5.1 s
-subscribe_events        ok, return_code 0
-open copy               index 1, name drive-copy, working dir + timeout exposed
-worksheet name/path     inputs/activate by name and path ok; unknown name isError
-recalculate/inputs      ok, 0 aliases
-set/get missing alias   set return_code 1, get error_code 1
-matrix missing alias    set_matrix return_code 1 (2x2); get/get_input/get_as error_code 1, matrix null
-set_values missing      count 4, all return_code 1 (real/string/sexpr/matrix)
-visible                 get true, false -> false, true -> true
-active_worksheet        index 1, active true
-set_calculation_timeout seconds 60
-open_ex                 options all 0, index 2
-save_as                 ok, file written
-events_poll             count 2: OnWorksheetRenamed + OnWorksheetSaved
-unsubscribe_events      ok, 0 failures
-close / close_all       ok
-quit                    ok, graceful or forced_kill reported
-relaunch after quit     ok; external window close detected; stale RCW reattached ok
-final status            running false
+protocol            malformed -32700; batch/non-object/missing-method -32600;
+                    unknown method -32601; unknown tool/arguments-array/wrong types -32602;
+                    notification silent; string + numeric ids echoed
+tools/list          41 tools, schemas valid, descriptions short
+mathcad_help        non-empty cheat sheet (<=14 lines)
+mcdx_*              entries, calculation, 15 regions, 14 results (Mathcad stopped)
+launch              ok, started true, version 12.0.0.1; already-running and hidden attach ok
+workspace_create    file exists, unzip -t ok, default title, active true
+active default      set_title/recalc/save/close with no index hit the active sheet
+list/status         active flag on every worksheet, one active, matches active_worksheet
+ambiguous name      two same-named files in a/b -> isError; full paths resolve
+missing alias       all error_code/return_code errors carry isError true
+set_values          missing value isError; wrong value type -> -32602
+open_ex/save_as     options accepted; events polled once (no duplicate delivery)
+close_all           remaining 0 user worksheets (Mathcad keeps a pristine blank)
+quit                ok, closed/close_failures/graceful/forced_kill reported
+stale RCW           external graceful close + external relaunch, new pid, list_worksheets reattaches
+hidden quit         Visible=false then quit -> graceful true, forced_kill false
+final status        running false; stdout had no non-JSON or stray/duplicate lines
 ```
 
 ## Behaviour worth knowing

@@ -11,9 +11,11 @@
 // Protocol: newline-delimited JSON on stdin/stdout, one message per line.
 // Everything diagnostic goes to stderr so stdout stays a clean MCP stream.
 
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -29,6 +31,8 @@ internal static class Program
         Environment.GetEnvironmentVariable("MATHCAD_INSTALL_DIR") ?? DefaultInstallDir;
 
     private static readonly string ExePath = Path.Combine(InstallDir, "MathcadPrime.exe");
+
+    private const int DefaultToolTimeoutSeconds = 180;
 
     private static dynamic? _app;
     private static MathcadEventSink? _eventSink;
@@ -49,11 +53,36 @@ internal static class Program
 
     private static StreamReader _in = null!;
     private static StreamWriter _out = null!;
+    private static readonly object SendGate = new();
+
+    private static readonly BlockingCollection<PendingTool> ToolQueue = new();
+    private static readonly object ToolGate = new();
+    private static PendingTool? _inFlight;
+    private static long _inFlightStart;
+    private static int _inFlightTimeout;
+    private static volatile bool _readerDone;
 
     private const uint WM_CLOSE = 0x0010;
 
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextLengthW(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder text, int maxCount);
 
     // ---------------------------------------------------------------- plumbing
 
@@ -61,8 +90,11 @@ internal static class Program
 
     private static void Send(JsonNode message)
     {
-        _out.WriteLine(message.ToJsonString());
-        _out.Flush();
+        lock (SendGate)
+        {
+            _out.WriteLine(message.ToJsonString());
+            _out.Flush();
+        }
     }
 
     private static void SendResult(JsonNode? id, JsonNode result) =>
@@ -81,6 +113,31 @@ internal static class Program
             ["error"] = new JsonObject { ["code"] = code, ["message"] = message }
         });
 
+    private static void SendToolText(JsonNode? id, string text, bool isError) =>
+        SendResult(id, new JsonObject
+        {
+            ["content"] = new JsonArray(new JsonObject
+            {
+                ["type"] = "text",
+                ["text"] = text
+            }),
+            ["isError"] = isError
+        });
+
+    private static readonly string[] SupportedProtocolVersions =
+    {
+        "2024-11-05", "2025-03-26", "2025-06-18"
+    };
+
+    private sealed class PendingTool
+    {
+        public JsonNode? Id;
+        public string Name = "";
+        public JsonObject Args = new();
+        public int TimeoutSeconds = DefaultToolTimeoutSeconds;
+        public bool Responded;
+    }
+
     private static int Main()
     {
         // Console.InputEncoding/OutputEncoding throw under Wine when stdio is a
@@ -89,74 +146,326 @@ internal static class Program
         _in = new StreamReader(Console.OpenStandardInput(), utf8);
         _out = new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true };
 
-        string? line;
-        while ((line = _in.ReadLine()) != null)
+        var readerThread = new Thread(ReaderLoop) { IsBackground = true, Name = "mcp-reader" };
+        var workerThread = new Thread(ToolWorkerLoop) { IsBackground = true, Name = "mcp-tools" };
+        try
         {
-            if (line.Trim().Length == 0)
-            {
-                continue;
-            }
+            workerThread.SetApartmentState(ApartmentState.STA);
+        }
+        catch
+        {
+            // Non-Windows build host: best effort only.
+        }
+        workerThread.Start();
+        readerThread.Start();
 
-            JsonNode? request;
-            try
-            {
-                request = JsonNode.Parse(line);
-            }
-            catch (Exception ex)
-            {
-                Log("unparseable line: " + ex.Message);
-                continue;
-            }
-
-            var method = request?["method"]?.GetValue<string>();
-            var id = request?["id"];
-            if (method == null || id == null)
-            {
-                // Notification (notifications/initialized, cancelled, ...): no reply.
-                continue;
-            }
-
-            try
-            {
-                switch (method)
-                {
-                    case "initialize":
-                        HandleInitialize(id, request?["params"]);
-                        break;
-                    case "ping":
-                        SendResult(id, new JsonObject());
-                        break;
-                    case "tools/list":
-                        SendResult(id, new JsonObject { ["tools"] = ToolCatalog() });
-                        break;
-                    case "tools/call":
-                        HandleToolCall(id, request?["params"]);
-                        break;
-                    case "resources/list":
-                        SendResult(id, new JsonObject { ["resources"] = new JsonArray() });
-                        break;
-                    case "prompts/list":
-                        SendResult(id, new JsonObject { ["prompts"] = new JsonArray() });
-                        break;
-                    default:
-                        SendError(id, -32601, "method not found: " + method);
-                        break;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("handler failed: " + ex);
-                SendError(id, -32603, ex.Message);
-            }
+        while (!_readerDone)
+        {
+            Thread.Sleep(100);
+            CheckToolTimeout();
         }
 
+        // Let an in-flight tool call finish so its reply reaches the pipe.
+        var drainDeadline = DateTime.UtcNow.AddSeconds(30);
+        while (DateTime.UtcNow < drainDeadline)
+        {
+            bool busy;
+            lock (ToolGate)
+            {
+                busy = _inFlight != null && !_inFlight.Responded;
+            }
+            if (!busy && ToolQueue.Count == 0)
+            {
+                break;
+            }
+            CheckToolTimeout();
+            Thread.Sleep(50);
+        }
+        ToolQueue.CompleteAdding();
+        workerThread.Join(2000);
         return 0;
+    }
+
+    private static void ReaderLoop()
+    {
+        try
+        {
+            string? line;
+            while ((line = _in.ReadLine()) != null)
+            {
+                if (line.Trim().Length == 0)
+                {
+                    continue;
+                }
+                HandleLine(line);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("stdin reader failed: " + ex.Message);
+        }
+        finally
+        {
+            _readerDone = true;
+        }
+    }
+
+    private static void HandleLine(string line)
+    {
+        JsonNode? request;
+        try
+        {
+            request = JsonNode.Parse(line);
+        }
+        catch (Exception ex)
+        {
+            Log("unparseable line: " + ex.Message);
+            SendError(null, -32700, "parse error: " + ex.Message);
+            return;
+        }
+
+        if (request is not JsonObject obj)
+        {
+            SendError(null, -32600, "invalid request: expected a JSON object");
+            return;
+        }
+
+        bool hasId = obj.TryGetPropertyValue("id", out var idNode);
+        JsonNode? id = hasId ? idNode : null;
+        if (!obj.TryGetPropertyValue("method", out var methodNode) ||
+            methodNode is not JsonValue methodValue ||
+            !methodValue.TryGetValue<string>(out var method) ||
+            string.IsNullOrEmpty(method))
+        {
+            SendError(id, -32600, "invalid request: method must be a string");
+            return;
+        }
+
+        if (!hasId)
+        {
+            // Notification (notifications/initialized, notifications/cancelled, ...): no reply.
+            return;
+        }
+
+        try
+        {
+            switch (method)
+            {
+                case "initialize":
+                    HandleInitialize(id, obj["params"]);
+                    break;
+                case "ping":
+                    SendResult(id, new JsonObject());
+                    break;
+                case "tools/list":
+                    SendResult(id, new JsonObject { ["tools"] = ToolCatalog() });
+                    break;
+                case "tools/call":
+                    EnqueueToolCall(id, obj["params"]);
+                    break;
+                default:
+                    SendError(id, -32601, "method not found: " + method);
+                    break;
+            }
+        }
+        catch (ArgException aex)
+        {
+            SendError(id, -32602, aex.Message);
+        }
+        catch (Exception ex)
+        {
+            Log("handler failed: " + ex);
+            SendError(id, -32603, "internal error: " + DescribeException(ex));
+        }
+    }
+
+    private static void EnqueueToolCall(JsonNode? id, JsonNode? param)
+    {
+        if (param is not JsonObject callParams)
+        {
+            throw new ArgException("tools/call params must be an object");
+        }
+        if (!callParams.TryGetPropertyValue("name", out var nameNode) ||
+            nameNode is not JsonValue nameValue ||
+            !nameValue.TryGetValue<string>(out var name) ||
+            name.Length == 0)
+        {
+            throw new ArgException("tool name must be a non-empty string");
+        }
+
+        JsonObject args;
+        if (!callParams.TryGetPropertyValue("arguments", out var argsNode) || argsNode == null)
+        {
+            args = new JsonObject();
+        }
+        else if (argsNode is JsonObject argsObject)
+        {
+            args = argsObject;
+        }
+        else
+        {
+            throw new ArgException("arguments must be an object");
+        }
+
+        if (!IsKnownTool(name))
+        {
+            throw new ArgException("unknown tool: " + name);
+        }
+
+        int timeoutSeconds = DefaultToolTimeoutSeconds;
+        if (name == "mathcad_launch" &&
+            args.TryGetPropertyValue("timeout_seconds", out var tsNode) &&
+            tsNode is JsonValue tsValue && tsValue.TryGetValue<int>(out var ts) && ts > 0)
+        {
+            timeoutSeconds = Math.Max(timeoutSeconds, ts + 60);
+        }
+
+        ToolQueue.Add(new PendingTool
+        {
+            Id = id?.DeepClone(),
+            Name = name,
+            Args = args,
+            TimeoutSeconds = timeoutSeconds
+        });
+    }
+
+    private static void ToolWorkerLoop()
+    {
+        try
+        {
+            foreach (var req in ToolQueue.GetConsumingEnumerable())
+            {
+                lock (ToolGate)
+                {
+                    _inFlight = req;
+                    _inFlightStart = Stopwatch.GetTimestamp();
+                    _inFlightTimeout = req.TimeoutSeconds;
+                }
+
+                string text = "";
+                bool isError = false;
+                int? rpcCode = null;
+                string? rpcMessage = null;
+                try
+                {
+                    text = CallTool(req.Name, req.Args);
+                }
+                catch (ArgException aex)
+                {
+                    rpcCode = -32602;
+                    rpcMessage = aex.Message;
+                }
+                catch (Exception ex)
+                {
+                    text = ex is ToolException ? ex.Message : DescribeException(ex);
+                    isError = true;
+                }
+
+                bool alreadyResponded;
+                lock (ToolGate)
+                {
+                    alreadyResponded = req.Responded;
+                    if (!alreadyResponded)
+                    {
+                        req.Responded = true;
+                    }
+                    _inFlight = null;
+                }
+                if (alreadyResponded)
+                {
+                    continue;
+                }
+
+                if (rpcCode.HasValue)
+                {
+                    SendError(req.Id, rpcCode.Value, rpcMessage!);
+                    continue;
+                }
+                if (!isError && PayloadIsError(text))
+                {
+                    isError = true;
+                }
+                SendToolText(req.Id, text, isError);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("tool worker stopped: " + ex);
+        }
+    }
+
+    private static void CheckToolTimeout()
+    {
+        PendingTool? timedOut = null;
+        int timeout = 0;
+        lock (ToolGate)
+        {
+            if (_inFlight == null || _inFlight.Responded)
+            {
+                return;
+            }
+            double elapsed = (Stopwatch.GetTimestamp() - _inFlightStart) / (double)Stopwatch.Frequency;
+            if (elapsed <= _inFlightTimeout)
+            {
+                return;
+            }
+            _inFlight.Responded = true;
+            timedOut = _inFlight;
+            timeout = _inFlightTimeout;
+        }
+        Log($"tool call timed out after {timeout}s: {timedOut.Name}");
+        SendToolText(timedOut.Id, "tool call timed out after " + timeout + "s: " + timedOut.Name, true);
+    }
+
+    private static bool PayloadIsError(string text)
+    {
+        try
+        {
+            if (JsonNode.Parse(text) is not JsonObject obj)
+            {
+                return false;
+            }
+            if (obj.TryGetPropertyValue("ok", out var okNode) &&
+                okNode is JsonValue okValue && okValue.TryGetValue<bool>(out var ok) && !ok)
+            {
+                return true;
+            }
+            foreach (var key in new[] { "error", "matrix_error", "com_error" })
+            {
+                if (obj.TryGetPropertyValue(key, out var errNode) && errNode != null)
+                {
+                    return true;
+                }
+            }
+            foreach (var key in new[] { "error_code", "element_errors" })
+            {
+                if (obj.TryGetPropertyValue(key, out var codeNode) &&
+                    codeNode is JsonValue codeValue &&
+                    codeValue.TryGetValue<int>(out var code) && code != 0)
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // Non-JSON payloads are plain text, not error markers.
+        }
+        return false;
     }
 
     private static void HandleInitialize(JsonNode? id, JsonNode? param)
     {
-        var requested = param?["protocolVersion"]?.GetValue<string>();
-        var version = string.IsNullOrEmpty(requested) ? "2024-11-05" : requested;
+        string? requested = null;
+        if (param is JsonObject p &&
+            p.TryGetPropertyValue("protocolVersion", out var pvNode) &&
+            pvNode is JsonValue pvValue)
+        {
+            pvValue.TryGetValue<string>(out requested);
+        }
+        string version = requested != null && SupportedProtocolVersions.Contains(requested)
+            ? requested
+            : "2024-11-05";
 
         SendResult(id, new JsonObject
         {
@@ -168,36 +477,8 @@ internal static class Program
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "mathcad-mcp",
-                ["version"] = "0.2.0"
+                ["version"] = "0.3.0"
             }
-        });
-    }
-
-    private static void HandleToolCall(JsonNode? id, JsonNode? param)
-    {
-        var name = param?["name"]?.GetValue<string>() ?? "";
-        var args = param?["arguments"] as JsonObject ?? new JsonObject();
-
-        string text;
-        bool isError = false;
-        try
-        {
-            text = CallTool(name, args);
-        }
-        catch (Exception ex)
-        {
-            text = ex is ToolException ? ex.Message : ex.GetType().Name + ": " + ex.Message;
-            isError = true;
-        }
-
-        SendResult(id, new JsonObject
-        {
-            ["content"] = new JsonArray(new JsonObject
-            {
-                ["type"] = "text",
-                ["text"] = text
-            }),
-            ["isError"] = isError
         });
     }
 
@@ -207,8 +488,7 @@ internal static class Program
     {
         if (!ProcsRunning())
         {
-            _app = null;
-            _eventsSubscribed = false;
+            ReleaseApp();
             throw new ToolException("Mathcad Prime is not running; call mathcad_launch first");
         }
 
@@ -222,9 +502,8 @@ internal static class Program
             catch (Exception ex)
             {
                 // Process restarted or the RCW dropped its connection: recreate.
-                Log("cached COM application is stale (" + ex.Message + "); reattaching");
-                _app = null;
-                _eventsSubscribed = false;
+                Log("cached COM application is stale (" + DescribeException(ex) + "); reattaching");
+                ReleaseApp();
             }
         }
 
@@ -251,7 +530,7 @@ internal static class Program
             catch (Exception ex)
             {
                 last = ex;
-                _app = null;
+                ReleaseApp();
                 if (!ProcsRunning())
                 {
                     break;
@@ -260,7 +539,7 @@ internal static class Program
             }
         }
 
-        throw new ToolException("failed to attach to MathcadPrime.Application: " + last?.Message);
+        throw new ToolException("failed to attach to MathcadPrime.Application: " + DescribeException(last));
     }
 
     private static void ReleaseApp()
@@ -269,9 +548,19 @@ internal static class Program
         // drops the last automation connection; FinalReleaseComObject here makes
         // Wine fault once the server has shut its side down.
         _app = null;
-        _eventsSubscribed = false;
+        ResetEvents();
         GC.Collect();
         GC.WaitForPendingFinalizers();
+    }
+
+    private static void ResetEvents()
+    {
+        _eventsSubscribed = false;
+        if (_eventSink != null)
+        {
+            _eventSink.Enabled = false;
+        }
+        EventBus.Reset();
     }
 
     private static bool ProcsRunning()
@@ -298,7 +587,10 @@ internal static class Program
             string win = ToWinPath(byName);
             string rawBase = BaseName(byName);
             string rawStem = StripExtension(rawBase);
+            bool hasDirectory = byName.IndexOf('/') >= 0 || byName.IndexOf('\\') >= 0 ||
+                                (byName.Length >= 2 && byName[1] == ':');
             var names = new List<string>();
+            var matches = new List<(int index, string label, object ws)>();
             for (int i = 0; i < count; i++)
             {
                 dynamic ws = sheets.Item(i);
@@ -308,31 +600,69 @@ internal static class Program
                 names.Add(name.Length > 0 ? name : full);
                 string fullBase = BaseName(full);
                 string fullStem = StripExtension(fullBase);
-                if (string.Equals(name, byName, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(full, byName, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(full, win, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(name, rawStem, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(fullStem, rawStem, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(fullBase, rawBase, StringComparison.OrdinalIgnoreCase))
+                bool match;
+                if (hasDirectory)
                 {
-                    return (ws, i);
+                    match = string.Equals(full, byName, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(full, win, StringComparison.OrdinalIgnoreCase);
                 }
+                else
+                {
+                    match = string.Equals(name, byName, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(name, rawStem, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(fullBase, rawBase, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(fullStem, rawStem, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(full, byName, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(fullBase, byName, StringComparison.OrdinalIgnoreCase);
+                }
+                if (match)
+                {
+                    matches.Add((i, i + ":" + (full.Length > 0 ? full : name), (object)ws));
+                }
+            }
+            if (matches.Count == 1)
+            {
+                return ((dynamic)matches[0].ws, matches[0].index);
+            }
+            if (matches.Count > 1)
+            {
+                throw new ToolException(
+                    "worksheet '" + byName + "' is ambiguous: matches " +
+                    string.Join(", ", matches.Select(m => m.label)) +
+                    "; pass index or a full path");
             }
             throw new ToolException(
                 "no open worksheet matches '" + byName + "' (open: " + string.Join(", ", names) + ")");
         }
 
-        int index = IntArg(args, "index", 1);
-        if (index < 0 || index >= count)
+        if (args.TryGetPropertyValue("index", out var indexNode) && indexNode != null)
         {
-            throw new ToolException($"worksheet index {index} out of range (0..{count - 1})");
+            int index = ParseIntNode(indexNode, "index");
+            if (index < 0 || index >= count)
+            {
+                throw new ToolException($"worksheet index {index} out of range (0..{count - 1})");
+            }
+            dynamic sheet = sheets.Item(index);
+            if (sheet == null)
+            {
+                throw new ToolException("worksheet at index " + index + " returned null");
+            }
+            return (sheet, index);
         }
-        dynamic sheet = sheets.Item(index);
-        if (sheet == null)
+
+        // Default: the active worksheet (Application.ActiveWorksheet).
+        dynamic? active = null;
+        try { active = app.ActiveWorksheet; } catch { }
+        if (active == null)
         {
-            throw new ToolException("worksheet at index " + index + " returned null");
+            throw new ToolException("no active worksheet; open or create one, or pass index or worksheet");
         }
-        return (sheet, index);
+        int activeIndex = IndexOfWorksheet(app, active, -1);
+        if (activeIndex < 0)
+        {
+            throw new ToolException("active worksheet is not in the Worksheets collection; pass index or worksheet");
+        }
+        return (active, activeIndex);
     }
 
     private static dynamic WorksheetAt(JsonObject args) => ResolveWorksheet(args).ws;
@@ -342,8 +672,14 @@ internal static class Program
 
     private static string StripExtension(string name)
     {
-        int dot = name.LastIndexOf('.');
-        return dot > 0 ? name.Substring(0, dot) : name;
+        foreach (string ext in new[] { ".mcdx", ".mctx" })
+        {
+            if (name.Length > ext.Length && name.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+            {
+                return name.Substring(0, name.Length - ext.Length);
+            }
+        }
+        return name;
     }
 
     private static int IndexOfWorksheet(dynamic app, dynamic ws, int fallback)
@@ -396,18 +732,71 @@ internal static class Program
         {
             return path;
         }
-        if (path.Length >= 2 && path[1] == ':')
+        path = path.Trim();
+        if (path == "~" || path.StartsWith("~/", StringComparison.Ordinal))
         {
-            return path;
+            string? home = Environment.GetEnvironmentVariable("HOME");
+            if (!string.IsNullOrEmpty(home))
+            {
+                path = home.TrimEnd('/') + (path.Length > 1 ? path.Substring(1) : "");
+            }
         }
-        if (path.StartsWith('/'))
+        if (path.StartsWith("\\\\", StringComparison.Ordinal))
         {
-            return "Z:" + path.Replace('/', '\\');
+            return path.Replace('/', '\\');
         }
-        return path;
+        if (path.Length >= 2 && char.IsLetter(path[0]) && path[1] == ':')
+        {
+            return NormalizeWinPath(path.Replace('/', '\\'));
+        }
+        if (path.StartsWith("/", StringComparison.Ordinal) ||
+            path.StartsWith("\\", StringComparison.Ordinal))
+        {
+            return NormalizeWinPath(("Z:" + path).Replace('/', '\\'));
+        }
+        string cwd = Directory.GetCurrentDirectory();
+        string cwdWin = cwd.StartsWith("/", StringComparison.Ordinal)
+            ? "Z:" + cwd.Replace('/', '\\')
+            : cwd.Replace('/', '\\');
+        return NormalizeWinPath((cwdWin.TrimEnd('\\') + "\\" + path).Replace('/', '\\'));
     }
 
-    private static JsonObject WorksheetInfo(dynamic ws, int index)
+    private static string NormalizeWinPath(string path)
+    {
+        string root = "";
+        int start = 0;
+        if (path.Length >= 2 && char.IsLetter(path[0]) && path[1] == ':')
+        {
+            root = path.Substring(0, 2);
+            start = 2;
+        }
+        var parts = path.Substring(start).Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+        var stack = new List<string>();
+        foreach (string part in parts)
+        {
+            if (part == ".")
+            {
+                continue;
+            }
+            if (part == "..")
+            {
+                if (stack.Count > 0)
+                {
+                    stack.RemoveAt(stack.Count - 1);
+                }
+                continue;
+            }
+            stack.Add(part);
+        }
+        return root + "\\" + string.Join("\\", stack);
+    }
+
+    private static dynamic? TryGetActiveWorksheet(dynamic app)
+    {
+        try { return app.ActiveWorksheet; } catch { return null; }
+    }
+
+    private static JsonObject WorksheetInfo(dynamic ws, int index, bool active = false)
     {
         string name = "", fullName = "", title = "";
         bool modified = false, readOnly = false;
@@ -424,7 +813,8 @@ internal static class Program
             ["title"] = title,
             ["fullName"] = fullName,
             ["modified"] = modified,
-            ["readOnly"] = readOnly
+            ["readOnly"] = readOnly,
+            ["active"] = active
         };
 
         try
@@ -493,15 +883,45 @@ internal static class Program
                 dynamic app = App();
                 int before = (int)app.Worksheets.Count;
                 app.CloseAll(saveOption);
+                // Mathcad keeps one pristine blank "Untitled" worksheet alive
+                // (closing it just makes Mathcad create another one). Close any
+                // remaining real worksheets, then treat only a pristine blank
+                // as zero remaining user worksheets.
+                int guard = 0;
                 int after = (int)app.Worksheets.Count;
+                while (after > 0 && !RemainingArePristineBlank(app) && guard++ < 16)
+                {
+                    int previous = after;
+                    try
+                    {
+                        dynamic remainingSheet = app.Worksheets.Item(after - 1);
+                        if (remainingSheet == null)
+                        {
+                            break;
+                        }
+                        remainingSheet.Close(saveOption);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("close_all extra close failed: " + DescribeException(ex));
+                        break;
+                    }
+                    after = (int)app.Worksheets.Count;
+                    if (after >= previous && !RemainingArePristineBlank(app))
+                    {
+                        break;
+                    }
+                }
+                bool pristineOnly = RemainingArePristineBlank(app);
+                int remaining = pristineOnly ? 0 : after;
                 return Json(new JsonObject
                 {
-                    ["ok"] = true,
-                    ["closed"] = before - after,
-                    ["remaining"] = after
+                    ["ok"] = remaining == 0,
+                    ["closed"] = Math.Max(0, before - after),
+                    ["remaining"] = remaining,
+                    ["pristine_blank"] = after > 0 && pristineOnly
                 });
             }
-
             case "mathcad_activate":
             {
                 var (ws, _) = ResolveWorksheet(args);
@@ -605,7 +1025,17 @@ internal static class Program
                 }
                 var info = new JsonObject { ["units"] = units };
                 try { info["error_code"] = Convert.ToInt32(result.ErrorCode); } catch { }
-                try { info["real"] = Number((double)result.RealResult); } catch { }
+                try
+                {
+                    double real = Convert.ToDouble(result.RealResult);
+                    var num = Number(real);
+                    info["real"] = num;
+                    if (num == null)
+                    {
+                        info["non_finite"] = true;
+                    }
+                }
+                catch { }
                 return Json(info);
             }
 
@@ -630,7 +1060,11 @@ internal static class Program
             {
                 var ws = WorksheetAt(args);
                 string alias = RequiredStr(args, "alias");
-                string value = ws.OutputGetStringValue(alias) ?? "";
+                string? value = ws.OutputGetStringValue(alias);
+                if (value == null)
+                {
+                    return Json(new JsonObject { ["value"] = null, ["error"] = "no string value (null)" });
+                }
                 return Json(new JsonObject { ["value"] = value });
             }
 
@@ -645,10 +1079,42 @@ internal static class Program
 
             case "mathcad_get_sexpr":
             {
+                // The COM worksheet exposes no OutputGetSExprValue; an S-expression
+                // output comes back through OutputGetValue as a string result.
                 var ws = WorksheetAt(args);
                 string alias = RequiredStr(args, "alias");
-                string value = ws.OutputGetSExprValue(alias) ?? "";
-                return Json(new JsonObject { ["value"] = value });
+                dynamic? result = ws.OutputGetValue(alias);
+                if (result == null)
+                {
+                    return Json(new JsonObject { ["value"] = null, ["error"] = "no result (null)" });
+                }
+                var info = new JsonObject { ["value"] = null };
+                try
+                {
+                    int ec = Convert.ToInt32(result.ErrorCode);
+                    if (ec != 0)
+                    {
+                        info["error_code"] = ec;
+                    }
+                }
+                catch { }
+                try
+                {
+                    string? s = result.StringResult;
+                    if (s != null)
+                    {
+                        info["value"] = s;
+                    }
+                    else
+                    {
+                        info["error"] = "no string value (null)";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    info["error"] = DescribeException(ex);
+                }
+                return Json(info);
             }
 
             case "mathcad_set_matrix":
@@ -700,98 +1166,7 @@ internal static class Program
                 return Json(Mcdx.Results(RequiredStr(args, "path")));
 
             case "mathcad_quit":
-            {
-                if (!ProcsRunning())
-                {
-                    _app = null;
-                    _eventsSubscribed = false;
-                    return Json(new JsonObject { ["ok"] = true, ["was_running"] = false });
-                }
-                // Application.Quit alone never closes the app while this process
-                // holds the automation connection, and the proxy disconnect that
-                // follows faults Wine's COM marshaller. Close each worksheet with
-                // the requested save option, ask the main window to close with
-                // WM_CLOSE (a clean exit lets the next launch register COM again),
-                // and only force-kill the process tree if that does not finish.
-                int saveOption = SaveOptionValue(StrArg(args, "save") ?? "discard");
-                int closed = 0, failed = 0;
-                try
-                {
-                    dynamic app = App();
-                    int count = (int)app.Worksheets.Count;
-                    for (int i = count - 1; i >= 0; i--)
-                    {
-                        try
-                        {
-                            dynamic ws = app.Worksheets.Item(i);
-                            if (ws != null)
-                            {
-                                ws.Close(saveOption);
-                                closed++;
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Log($"close of worksheet {i} failed: {ex.Message}");
-                            failed++;
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Log("mathcad_quit could not close worksheets over COM: " + ex.Message);
-                    failed++;
-                }
-
-                _app = null;
-                _eventsSubscribed = false;
-                bool graceful = false;
-                foreach (var p in Process.GetProcessesByName("MathcadPrime"))
-                {
-                    try
-                    {
-                        p.Refresh();
-                        var hwnd = p.MainWindowHandle;
-                        if (hwnd != IntPtr.Zero && PostMessageW(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
-                        {
-                            graceful = true;
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Log("WM_CLOSE failed for pid " + p.Id + ": " + ex.Message);
-                    }
-                }
-                for (int i = 0; i < 100 && ProcsRunning(); i++)
-                {
-                    Thread.Sleep(200);
-                }
-
-                bool forcedKill = false;
-                if (ProcsRunning())
-                {
-                    forcedKill = true;
-                    foreach (var p in Process.GetProcessesByName("MathcadPrime"))
-                    {
-                        try { p.Kill(entireProcessTree: true); }
-                        catch (Exception ex) { Log("kill failed for pid " + p.Id + ": " + ex.Message); }
-                    }
-                    for (int i = 0; i < 10 && ProcsRunning(); i++)
-                    {
-                        Thread.Sleep(300);
-                    }
-                }
-
-                return Json(new JsonObject
-                {
-                    ["ok"] = !ProcsRunning(),
-                    ["was_running"] = true,
-                    ["closed"] = closed,
-                    ["close_failures"] = failed,
-                    ["graceful"] = graceful && !forcedKill,
-                    ["forced_kill"] = forcedKill
-                });
-            }
+                return Json(Quit(args));
 
             case "mathcad_kill":
             {
@@ -806,15 +1181,10 @@ internal static class Program
                     }
                     catch (Exception ex)
                     {
-                        Log("kill failed for pid " + p.Id + ": " + ex.Message);
+                        Log("kill failed for pid " + p.Id + ": " + DescribeException(ex));
                     }
                 }
-                _app = null;
-                _eventsSubscribed = false;
-                if (_eventSink != null)
-                {
-                    _eventSink.Enabled = false;
-                }
+                ReleaseApp();
                 for (int i = 0; i < 10 && ProcsRunning(); i++)
                 {
                     Thread.Sleep(300);
@@ -826,10 +1196,308 @@ internal static class Program
                 });
             }
 
+            case "mathcad_workspace_create":
+                return Json(WorkspaceCreate(args));
+
+            case "mathcad_help":
+                return Json(new JsonObject { ["help"] = HelpText });
+
             default:
-                throw new ToolException("unknown tool: " + name);
+                throw new ArgException("unknown tool: " + name);
         }
     }
+
+    private static bool RemainingArePristineBlank(dynamic app)
+    {
+        try
+        {
+            dynamic sheets = app.Worksheets;
+            int count = (int)sheets.Count;
+            if (count == 0)
+            {
+                return true;
+            }
+            for (int i = 0; i < count; i++)
+            {
+                dynamic ws = sheets.Item(i);
+                if (ws == null)
+                {
+                    return false;
+                }
+                string full = "", name = "";
+                try { full = ws.FullName ?? ""; } catch { }
+                try { name = ws.Name ?? ""; } catch { }
+                if (full.Length > 0 || !name.StartsWith("Untitled", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                bool modified = true;
+                try { modified = (bool)ws.Modified; } catch { modified = true; }
+                if (modified)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static JsonObject Quit(JsonObject args)
+    {
+        if (!ProcsRunning())
+        {
+            ReleaseApp();
+            return new JsonObject { ["ok"] = true, ["was_running"] = false };
+        }
+
+        // Application.Quit alone never closes the app while this process
+        // holds the automation connection, and the proxy disconnect that
+        // follows faults Wine's COM marshaller. Close each worksheet with
+        // the requested save option, ask the main window to close with
+        // WM_CLOSE (a clean exit lets the next launch register COM again),
+        // and only force-kill the process tree if that does not finish.
+        int saveOption = SaveOptionValue(StrArg(args, "save") ?? "discard");
+        int closed = 0, failed = 0, remaining = -1;
+        dynamic? app = null;
+        try
+        {
+            app = App();
+            int initial = (int)app.Worksheets.Count;
+            for (int i = initial - 1; i >= 0; i--)
+            {
+                try
+                {
+                    dynamic ws = app.Worksheets.Item(i);
+                    if (ws == null)
+                    {
+                        failed++;
+                        continue;
+                    }
+                    ws.Close(saveOption);
+                    closed++;
+                }
+                catch (Exception ex)
+                {
+                    Log($"close of worksheet {i} failed: {DescribeException(ex)}");
+                    failed++;
+                }
+            }
+            try { remaining = (int)app.Worksheets.Count; } catch { remaining = -1; }
+        }
+        catch (Exception ex)
+        {
+            Log("mathcad_quit could not close worksheets over COM: " + DescribeException(ex));
+            failed++;
+        }
+
+        bool pristineOnly = false;
+        object? appObject = app;
+        if (failed == 0 && remaining > 0 && appObject != null)
+        {
+            try { pristineOnly = RemainingArePristineBlank((dynamic)appObject); } catch { }
+        }
+        bool safeToQuit = failed == 0 && (remaining == 0 || pristineOnly);
+        if (pristineOnly)
+        {
+            remaining = 0;
+        }
+        if (safeToQuit && appObject != null)
+        {
+            // A hidden Mathcad window has no usable MainWindowHandle; make it
+            // visible over COM so WM_CLOSE reaches the real main window.
+            try { ((dynamic)appObject).Visible = true; } catch { }
+        }
+        ReleaseApp();
+
+        if (!safeToQuit)
+        {
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["was_running"] = true,
+                ["closed"] = closed,
+                ["close_failures"] = failed,
+                ["remaining"] = remaining,
+                ["graceful"] = false,
+                ["forced_kill"] = false,
+                ["error"] = "quit skipped: worksheets did not all close cleanly (failed=" + failed +
+                            ", remaining=" + remaining + "); resolve prompts or unsaved worksheets first"
+            };
+        }
+
+        bool posted = false;
+        foreach (IntPtr hwnd in FindMathcadWindows())
+        {
+            try
+            {
+                if (PostMessageW(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
+                {
+                    posted = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("WM_CLOSE failed: " + DescribeException(ex));
+            }
+        }
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (DateTime.UtcNow < deadline && ProcsRunning())
+        {
+            Thread.Sleep(200);
+        }
+
+        bool forcedKill = false;
+        if (ProcsRunning())
+        {
+            forcedKill = true;
+            foreach (var p in Process.GetProcessesByName("MathcadPrime"))
+            {
+                try { p.Kill(entireProcessTree: true); }
+                catch (Exception ex) { Log("kill failed for pid " + p.Id + ": " + DescribeException(ex)); }
+            }
+            for (int i = 0; i < 10 && ProcsRunning(); i++)
+            {
+                Thread.Sleep(300);
+            }
+        }
+        bool alive = ProcsRunning();
+        ReleaseApp();
+
+        return new JsonObject
+        {
+            ["ok"] = !alive,
+            ["was_running"] = true,
+            ["closed"] = closed,
+            ["close_failures"] = failed,
+            ["remaining"] = remaining,
+            ["graceful"] = posted && !forcedKill,
+            ["forced_kill"] = forcedKill
+        };
+    }
+
+    private static List<IntPtr> FindMathcadWindows()
+    {
+        var pids = new HashSet<uint>();
+        foreach (var p in Process.GetProcessesByName("MathcadPrime"))
+        {
+            try { pids.Add((uint)p.Id); } catch { }
+        }
+        var found = new List<IntPtr>();
+        var fallback = new List<IntPtr>();
+        if (pids.Count > 0)
+        {
+            EnumWindows((hwnd, _) =>
+            {
+                try
+                {
+                    GetWindowThreadProcessId(hwnd, out uint pid);
+                    if (pid == 0 || !pids.Contains(pid))
+                    {
+                        return true;
+                    }
+                    int len = GetWindowTextLengthW(hwnd);
+                    string title = "";
+                    if (len > 0)
+                    {
+                        var sb = new StringBuilder(len + 1);
+                        GetWindowTextW(hwnd, sb, sb.Capacity);
+                        title = sb.ToString();
+                    }
+                    if (title.IndexOf("Mathcad", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        found.Add(hwnd);
+                    }
+                    else if (IsWindowVisible(hwnd) && len > 0)
+                    {
+                        fallback.Add(hwnd);
+                    }
+                }
+                catch
+                {
+                    // ignore window enumeration hiccups
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        if (found.Count > 0)
+        {
+            return found;
+        }
+        if (fallback.Count > 0)
+        {
+            return fallback;
+        }
+        // Last resort: the process's own main window handle.
+        foreach (var p in Process.GetProcessesByName("MathcadPrime"))
+        {
+            try
+            {
+                p.Refresh();
+                if (p.MainWindowHandle != IntPtr.Zero)
+                {
+                    found.Add(p.MainWindowHandle);
+                }
+            }
+            catch { }
+        }
+        return found;
+    }
+
+    private static JsonObject WorkspaceCreate(JsonObject args)
+    {
+        dynamic app = App();
+        string? path = StrArg(args, "path");
+        string target = string.IsNullOrEmpty(path) ? "" : ToWinPath(path);
+        dynamic? ws = app.Open("");
+        if (ws == null)
+        {
+            throw new ToolException("Open returned null for a new worksheet");
+        }
+        int count = (int)app.Worksheets.Count;
+        int index = IndexOfWorksheet(app, ws, count - 1);
+
+        string? title = StrArg(args, "title");
+        if (title == null)
+        {
+            title = string.IsNullOrEmpty(path) ? "Untitled" : StripExtension(BaseName(path));
+            if (title.Length == 0)
+            {
+                title = "Untitled";
+            }
+        }
+        ws.SetTitle(title);
+        if (target.Length > 0)
+        {
+            ws.SaveAs(target);
+        }
+
+        int activeIndex = -1;
+        dynamic? active = TryGetActiveWorksheet(app);
+        if (active != null)
+        {
+            activeIndex = IndexOfWorksheet(app, active, -1);
+        }
+        return WorksheetInfo(ws, index, activeIndex == index);
+    }
+
+    private const string HelpText =
+        "create: mathcad_workspace_create {path?, title?} makes a new worksheet, saves it and sets its title; mathcad_open {path} opens an existing file.\n" +
+        "save/close: mathcad_save, mathcad_save_as {path}, mathcad_close {index?, worksheet?, save?}; close defaults to save:\"discard\".\n" +
+        "close_all and quit also default to save:\"discard\"; quit never force-kills if a close failed.\n" +
+        "index is 0-based (mathcad_list_worksheets); omit index/worksheet to act on the active worksheet.\n" +
+        "mathcad_status and mathcad_list_worksheets include active per worksheet.\n" +
+        "recalculate after edits with mathcad_recalculate; pause/resume use mathcad_pause / mathcad_resume.\n" +
+        "values: mathcad_set_value, mathcad_set_string, mathcad_set_sexpr, mathcad_set_matrix, mathcad_set_values.\n" +
+        "reads: mathcad_get_value, mathcad_get_value_as, mathcad_get_string, mathcad_get_sexpr, mathcad_get_matrix.\n" +
+        "alias value tools need Input Control / Output Control regions; list aliases with mathcad_inputs / mathcad_outputs.\n" +
+        "Linux paths like /tmp/x.mcdx map to Z:\\tmp\\x.mcdx automatically.\n" +
+        "Typical flow: workspace_create -> set values -> recalculate -> get outputs -> save -> close.\n" +
+        "mathcad_mcdx_* reads .mcdx/.mctx files directly without Mathcad running.\n" +
+        "Errors return isError:true with a JSON payload carrying ok:false, error or a nonzero error_code.";
 
     private static JsonObject StatusSnapshot()
     {
@@ -860,7 +1528,7 @@ internal static class Program
                 if (active != null)
                 {
                     int idx = IndexOfWorksheet(app, active, -1);
-                    snapshot["activeWorksheet"] = WorksheetInfo(active, idx);
+                    snapshot["activeWorksheet"] = WorksheetInfo(active, idx, true);
                 }
             }
             catch
@@ -875,16 +1543,17 @@ internal static class Program
             {
                 ["running"] = true,
                 ["pid"] = pid,
-                ["com_error"] = ex.Message
+                ["com_error"] = DescribeException(ex)
             };
         }
     }
 
     private static JsonObject Launch(int timeoutSeconds)
     {
+        bool alreadyRunning = ProcsRunning();
         bool started = false;
 
-        if (!ProcsRunning())
+        if (!alreadyRunning)
         {
             if (!File.Exists(ExePath))
             {
@@ -893,73 +1562,82 @@ internal static class Program
 
             // Run the apphost, not `dotnet.exe MathcadPrime.dll`: native pieces
             // (symbolic engine) resolve paths relative to the process EXE.
+            // No pipe redirection: a child inheriting the server's stdout would
+            // corrupt the JSON-RPC stream.
             var psi = new ProcessStartInfo(ExePath)
             {
                 WorkingDirectory = InstallDir,
-                UseShellExecute = false,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
+                UseShellExecute = true
             };
-            var child = Process.Start(psi) ?? throw new ToolException("failed to start MathcadPrime.exe");
-            child.OutputDataReceived += (_, _) => { };
-            child.ErrorDataReceived += (_, _) => { };
-            child.BeginOutputReadLine();
-            child.BeginErrorReadLine();
+            Process.Start(psi);
             started = true;
-            Log("started MathcadPrime.exe pid " + child.Id);
+            Log("started MathcadPrime.exe");
         }
 
-        bool windowed = false;
-        var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
-        while (DateTime.UtcNow < deadline)
+        var deadline = DateTime.UtcNow.AddSeconds(Math.Max(0, timeoutSeconds));
+        bool windowed = alreadyRunning;
+        if (!alreadyRunning)
         {
-            foreach (var p in Process.GetProcessesByName("MathcadPrime"))
+            while (true)
             {
-                try
+                if (!ProcsRunning())
                 {
-                    p.Refresh();
-                    var title = p.MainWindowTitle;
-                    if (!string.IsNullOrEmpty(title) &&
-                        title.IndexOf("Mathcad", StringComparison.OrdinalIgnoreCase) >= 0)
+                    ReleaseApp();
+                    throw new ToolException("MathcadPrime.exe exited before its window appeared");
+                }
+                foreach (var p in Process.GetProcessesByName("MathcadPrime"))
+                {
+                    try
                     {
-                        windowed = true;
-                        break;
+                        p.Refresh();
+                        var title = p.MainWindowTitle;
+                        if (!string.IsNullOrEmpty(title) &&
+                            title.IndexOf("Mathcad", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            windowed = true;
+                            break;
+                        }
+                    }
+                    catch
+                    {
+                        // process vanished; loop re-enumerates
                     }
                 }
-                catch
+                if (windowed)
                 {
-                    // process vanished; loop re-enumerates
+                    break;
                 }
+                if (DateTime.UtcNow >= deadline)
+                {
+                    throw new ToolException("timed out waiting for the Mathcad window after " + timeoutSeconds + "s");
+                }
+                Thread.Sleep(250);
             }
-
-            if (windowed)
-            {
-                break;
-            }
-            Thread.Sleep(1000);
         }
 
-        if (!windowed)
-        {
-            throw new ToolException("timed out waiting for the Mathcad window after " + timeoutSeconds + "s");
-        }
-
-        // The window exists before COM is ready (and a relaunch after a forced
-        // kill can take a while under Wine); poll until the object answers.
+        // If Mathcad was already running it may be hidden (Visible=false) and
+        // its window title empty; skip the window wait and go straight to COM.
+        // Poll until the object answers within the same overall deadline.
         string? lastError = null;
-        int comAttempts = Math.Max(60, timeoutSeconds);
-        for (int i = 0; i < comAttempts; i++)
+        int attempt = 0;
+        while (true)
         {
+            attempt++;
+            if (!ProcsRunning())
+            {
+                ReleaseApp();
+                throw new ToolException("MathcadPrime.exe exited before COM answered" +
+                                        (lastError != null ? ": " + lastError : ""));
+            }
             try
             {
                 dynamic app = App();
                 string version = app.GetVersion() ?? "";
                 int count = 0;
                 try { count = (int)app.Worksheets.Count; } catch { }
-                if (i > 0)
+                if (attempt > 1)
                 {
-                    Log($"COM answered after {i + 1} attempt(s)");
+                    Log($"COM answered after {attempt} attempt(s)");
                 }
                 return new JsonObject
                 {
@@ -971,23 +1649,60 @@ internal static class Program
             }
             catch (Exception ex)
             {
-                lastError = ex.Message;
-                if (i == 0 || (i + 1) % 10 == 0)
+                lastError = DescribeException(ex);
+                if (attempt == 1 || attempt % 10 == 0)
                 {
-                    Log($"COM attach attempt {i + 1}/{comAttempts} failed: {ex.Message}");
+                    Log($"COM attach attempt {attempt} failed: {lastError}");
                 }
                 ReleaseApp();
-                Thread.Sleep(1000);
+                if (DateTime.UtcNow >= deadline)
+                {
+                    break;
+                }
+                Thread.Sleep(500);
             }
         }
 
-        throw new ToolException("Mathcad window is up but COM did not answer: " + lastError);
+        throw new ToolException("Mathcad " + (started ? "window is up but COM did not answer: " : "COM did not answer: ") + lastError);
+    }
+
+    private static bool MappedFileExists(string winPath)
+    {
+        if (string.IsNullOrEmpty(winPath))
+        {
+            return false;
+        }
+        try
+        {
+            if (File.Exists(winPath))
+            {
+                return true;
+            }
+            if (winPath.StartsWith("Z:\\", StringComparison.OrdinalIgnoreCase))
+            {
+                string unix = "/" + winPath.Substring(3).Replace('\\', '/');
+                return File.Exists(unix);
+            }
+        }
+        catch
+        {
+            // fall through to false
+        }
+        return false;
     }
 
     private static JsonObject OpenWorksheet(string? path)
     {
         dynamic app = App();
-        string target = string.IsNullOrEmpty(path) ? "" : ToWinPath(path);
+        string target = "";
+        if (!string.IsNullOrEmpty(path))
+        {
+            target = ToWinPath(path);
+            if (!MappedFileExists(target))
+            {
+                throw new ToolException("worksheet file not found: " + path);
+            }
+        }
         dynamic? ws = app.Open(target);
         if (ws == null)
         {
@@ -996,14 +1711,28 @@ internal static class Program
 
         int count = (int)app.Worksheets.Count;
         int index = IndexOfWorksheet(app, ws, count - 1);
-        return WorksheetInfo(ws, index);
+        int activeIndex = -1;
+        dynamic? active = TryGetActiveWorksheet(app);
+        if (active != null)
+        {
+            activeIndex = IndexOfWorksheet(app, active, -1);
+        }
+        return WorksheetInfo(ws, index, activeIndex == index);
     }
 
     private static JsonObject OpenWorksheetEx(JsonObject args)
     {
         dynamic app = App();
         string path = StrArg(args, "path") ?? "";
-        string target = string.IsNullOrEmpty(path) ? "" : ToWinPath(path);
+        string target = "";
+        if (!string.IsNullOrEmpty(path))
+        {
+            target = ToWinPath(path);
+            if (!MappedFileExists(target))
+            {
+                throw new ToolException("worksheet file not found: " + path);
+            }
+        }
 
         dynamic? optionsObj = app.CreateWorksheetReadonlyOptions();
         if (optionsObj == null)
@@ -1031,7 +1760,13 @@ internal static class Program
         }
         int count = (int)app.Worksheets.Count;
         int index = IndexOfWorksheet(app, ws, count - 1);
-        var info = WorksheetInfo(ws, index);
+        int activeIndex = -1;
+        dynamic? active = TryGetActiveWorksheet(app);
+        if (active != null)
+        {
+            activeIndex = IndexOfWorksheet(app, active, -1);
+        }
+        var info = WorksheetInfo(ws, index, activeIndex == index);
         if (optionResults.Count > 0)
         {
             info["optionResults"] = optionResults;
@@ -1071,9 +1806,7 @@ internal static class Program
             return new JsonObject { ["active"] = null };
         }
         int idx = IndexOfWorksheet(app, active, -1);
-        var info = WorksheetInfo(active, idx);
-        info["active"] = true;
-        return info;
+        return WorksheetInfo(active, idx, true);
     }
 
     private static JsonObject SetMatrix(JsonObject args)
@@ -1106,13 +1839,28 @@ internal static class Program
                 }
                 catch (Exception ex)
                 {
-                    throw new ToolException($"SetMatrixElement({r},{c}) failed: {ex.Message}");
+                    throw new ToolException($"SetMatrixElement({r},{c}) failed: {DescribeException(ex)}");
                 }
                 if (erc != 0)
                 {
                     elementErrors++;
                 }
             }
+        }
+
+        if (elementErrors > 0)
+        {
+            // Never commit a partly filled matrix to the worksheet.
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["return_code"] = -1,
+                ["rows"] = rows,
+                ["columns"] = cols,
+                ["units"] = units,
+                ["element_errors"] = elementErrors,
+                ["error"] = "one or more matrix elements could not be set; matrix not committed"
+            };
         }
 
         int rc;
@@ -1122,11 +1870,11 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            throw new ToolException("SetMatrixValue failed: " + ex.Message);
+            throw new ToolException("SetMatrixValue failed: " + DescribeException(ex));
         }
         return new JsonObject
         {
-            ["ok"] = rc == 0 && elementErrors == 0,
+            ["ok"] = rc == 0,
             ["return_code"] = rc,
             ["rows"] = rows,
             ["columns"] = cols,
@@ -1139,7 +1887,7 @@ internal static class Program
     {
         if (result == null)
         {
-            return new JsonObject { ["error"] = "no result (null)" };
+            return new JsonObject { ["error"] = "no result (null)", ["matrix"] = null };
         }
 
         var info = new JsonObject();
@@ -1180,6 +1928,7 @@ internal static class Program
                     info["columns"] = cols;
                     var values = new JsonArray();
                     int elementErrors = 0;
+                    int nonFinite = 0;
                     for (int r = 0; r < rows; r++)
                     {
                         var row = new JsonArray();
@@ -1188,7 +1937,11 @@ internal static class Program
                             try
                             {
                                 object?[] elementArgs = { r, c, 0.0 };
-                                int erc = Convert.ToInt32(ComInvoke(matrixObject, "GetMatrixElement", elementArgs));
+                                // GetMatrixElement's third COM parameter is by-ref;
+                                // without ParameterModifier the out value never updates.
+                                int erc = Convert.ToInt32(ComInvokeByRef(
+                                    matrixObject, "GetMatrixElement", elementArgs,
+                                    new[] { false, false, true }));
                                 double v = Convert.ToDouble(elementArgs[2]);
                                 if (erc != 0)
                                 {
@@ -1197,14 +1950,23 @@ internal static class Program
                                 }
                                 else
                                 {
-                                    row.Add(Number(v));
+                                    var num = Number(v);
+                                    if (num == null)
+                                    {
+                                        nonFinite++;
+                                        row.Add(null);
+                                    }
+                                    else
+                                    {
+                                        row.Add(num);
+                                    }
                                 }
                             }
                             catch (Exception ex)
                             {
                                 elementErrors++;
-                                row.Add(Number(double.NaN));
-                                Log($"GetMatrixElement({r},{c}) failed: {ex.Message}");
+                                row.Add(null);
+                                Log($"GetMatrixElement({r},{c}) failed: {DescribeException(ex)}");
                             }
                         }
                         values.Add(row);
@@ -1214,16 +1976,33 @@ internal static class Program
                     {
                         info["element_errors"] = elementErrors;
                     }
+                    if (nonFinite > 0)
+                    {
+                        info["non_finite_elements"] = nonFinite;
+                    }
                 }
             }
         }
         catch (Exception ex)
         {
-            info["matrix_error"] = ex.Message;
-            Log("MatrixResultInfo failed: " + ex);
+            info["matrix_error"] = DescribeException(ex);
+            Log("MatrixResultInfo failed: " + DescribeException(ex));
         }
 
         return info;
+    }
+
+    private static string RequiredItemString(JsonObject item, int itemIndex)
+    {
+        if (!item.TryGetPropertyValue("value", out var valNode) || valNode == null)
+        {
+            throw new ToolException($"items[{itemIndex}].value is required");
+        }
+        if (valNode is JsonValue v && v.TryGetValue<string>(out var s))
+        {
+            return s;
+        }
+        throw new ArgException($"items[{itemIndex}].value must be a string");
     }
 
     private static JsonObject SetValues(JsonObject args)
@@ -1231,7 +2010,7 @@ internal static class Program
         var ws = WorksheetAt(args);
         var itemsNode = args["items"] as JsonArray
                         ?? throw new ToolException("items must be an array");
-        int timeout = IntArg(args, "timeout_seconds", -1);
+        int timeout = IntArg(args, "timeout_seconds", 10);
 
         dynamic? setter = ws.CreateValuesSetter();
         if (setter == null)
@@ -1261,24 +2040,24 @@ internal static class Program
                 }
                 case "string":
                 {
-                    string value = StrArg(item, "value") ?? "";
+                    string value = RequiredItemString(item, itemIndex);
                     setter.AddStringValue(alias, value);
                     break;
                 }
                 case "sexpr":
                 case "s-expr":
                 {
-                    string value = StrArg(item, "value") ?? StrArg(item, "expr") ?? "";
+                    string value = RequiredItemString(item, itemIndex);
                     setter.AddSExprValue(alias, value);
                     break;
                 }
                 case "matrix":
                 {
-                    if (item["value"] == null)
+                    if (!item.TryGetPropertyValue("value", out var matrixValue) || matrixValue == null)
                     {
                         throw new ToolException($"items[{itemIndex}].value is required");
                     }
-                    var data = ParseMatrix2D(item["value"], out int rows, out int cols);
+                    var data = ParseMatrix2D(matrixValue, out int rows, out int cols);
                     var arr = new object[rows, cols];
                     for (int r = 0; r < rows; r++)
                     {
@@ -1346,6 +2125,18 @@ internal static class Program
 
         if (enabled)
         {
+            if (_eventsSubscribed && _eventSink != null && _eventSink.Enabled)
+            {
+                // Already registered: InitializeEvents2 again would deliver duplicates.
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["return_code"] = 0,
+                    ["subscribed"] = true,
+                    ["enabled"] = true,
+                    ["pending"] = EventBus.PendingCount
+                };
+            }
             if (_eventSink == null)
             {
                 _eventSink = new MathcadEventSink();
@@ -1353,6 +2144,10 @@ internal static class Program
             _eventSink.Enabled = true;
             int rc = Convert.ToInt32(app.InitializeEvents2(_eventSink, true));
             _eventsSubscribed = rc == 0;
+            if (!_eventsSubscribed)
+            {
+                _eventSink.Enabled = false;
+            }
             return new JsonObject
             {
                 ["ok"] = rc == 0,
@@ -1363,11 +2158,7 @@ internal static class Program
             };
         }
 
-        _eventsSubscribed = false;
-        if (_eventSink != null)
-        {
-            _eventSink.Enabled = false;
-        }
+        ResetEvents();
         int failures = 0;
         foreach (int code in EventCodes)
         {
@@ -1382,7 +2173,7 @@ internal static class Program
             catch (Exception ex)
             {
                 failures++;
-                Log($"UnsubscribeEvent({code}) failed: {ex.Message}");
+                Log($"UnsubscribeEvent({code}) failed: {DescribeException(ex)}");
             }
         }
         return new JsonObject
@@ -1417,11 +2208,17 @@ internal static class Program
         dynamic app = App();
         dynamic sheets = app.Worksheets;
         int count = (int)sheets.Count;
+        int activeIndex = -1;
+        dynamic? active = TryGetActiveWorksheet(app);
+        if (active != null)
+        {
+            activeIndex = IndexOfWorksheet(app, active, -1);
+        }
         var list = new JsonArray();
         for (int i = 0; i < count; i++)
         {
             dynamic ws = sheets.Item(i);
-            list.Add(WorksheetInfo(ws, i));
+            list.Add(WorksheetInfo(ws, i, i == activeIndex));
         }
         return list;
     }
@@ -1451,26 +2248,138 @@ internal static class Program
         }
 
         var info = new JsonObject();
-        try { info["error_code"] = (int)result.ErrorCode; } catch { }
-        try { info["result_type"] = (int)result.ResultType; } catch { }
-        try { info["real"] = Number((double)result.RealResult); } catch { }
-        try { info["units"] = (string)result.Units ?? ""; } catch { }
+        int errorCode = 0;
+        bool hasErrorCode = false;
         try
         {
-            string? s = result.StringResult;
-            if (!string.IsNullOrEmpty(s)) info["string"] = s;
+            errorCode = Convert.ToInt32(result.ErrorCode);
+            info["error_code"] = errorCode;
+            hasErrorCode = true;
+        }
+        catch (Exception ex)
+        {
+            info["error"] = "ErrorCode read failed: " + DescribeException(ex);
+        }
+        int resultType = -1;
+        bool hasResultType = false;
+        try
+        {
+            resultType = Convert.ToInt32(result.ResultType);
+            info["result_type"] = resultType;
+            hasResultType = true;
+        }
+        catch (Exception ex)
+        {
+            if (!hasErrorCode)
+            {
+                info["error"] = "ResultType read failed: " + DescribeException(ex);
+            }
+        }
+        try
+        {
+            string? units = result.Units;
+            info["units"] = units ?? "";
         }
         catch { }
+
+        if (hasErrorCode && errorCode != 0)
+        {
+            return info;
+        }
+        if (!hasResultType)
+        {
+            return info;
+        }
+
+        // ValueResultTypes: None=0, Real=1, String=2, Matrix=3.
+        if (resultType == 1)
+        {
+            try
+            {
+                double real = Convert.ToDouble(result.RealResult);
+                var num = Number(real);
+                info["real"] = num;
+                if (num == null)
+                {
+                    info["non_finite"] = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                info["real"] = null;
+                info["error"] = "RealResult read failed: " + DescribeException(ex);
+            }
+        }
+        else if (resultType == 2)
+        {
+            try
+            {
+                string? s = result.StringResult;
+                info["string"] = s is null ? null : JsonValue.Create(s);
+            }
+            catch (Exception ex)
+            {
+                info["string"] = null;
+                info["error"] = "StringResult read failed: " + DescribeException(ex);
+            }
+        }
+        else if (resultType == 3)
+        {
+            var matrixInfo = MatrixResultInfo(result);
+            foreach (var kv in matrixInfo)
+            {
+                info[kv.Key] = kv.Value?.DeepClone();
+            }
+        }
+        else
+        {
+            info["error"] = "no value result (result_type None)";
+        }
         return info;
     }
 
     // Reflection late-binding bypasses the DLR's ITypeInfo scan, which fails
     // with TYPE_E_ELEMENTNOTFOUND on the Matrix proxy interface under Wine.
     private static object? ComInvoke(object target, string name, params object?[] args) =>
-        target.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, target, args);
+        InvokeReflected(target, name, BindingFlags.InvokeMethod, args);
 
     private static object? ComGet(object target, string name) =>
-        target.GetType().InvokeMember(name, BindingFlags.GetProperty, null, target, null);
+        InvokeReflected(target, name, BindingFlags.GetProperty, null);
+
+    private static object? ComInvokeByRef(object target, string name, object?[] args, bool[] byRef)
+    {
+        var modifiers = new ParameterModifier(args.Length);
+        for (int i = 0; i < byRef.Length && i < args.Length; i++)
+        {
+            if (byRef[i])
+            {
+                modifiers[i] = true;
+            }
+        }
+        try
+        {
+            return target.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, target,
+                args, new[] { modifiers }, null, null);
+        }
+        catch (TargetInvocationException tie) when (tie.InnerException != null)
+        {
+            ExceptionDispatchInfo.Capture(tie.InnerException).Throw();
+            throw;
+        }
+    }
+
+    private static object? InvokeReflected(object target, string name, BindingFlags flags, object?[]? args)
+    {
+        try
+        {
+            return target.GetType().InvokeMember(name, flags, null, target, args);
+        }
+        catch (TargetInvocationException tie) when (tie.InnerException != null)
+        {
+            ExceptionDispatchInfo.Capture(tie.InnerException).Throw();
+            throw;
+        }
+    }
 
     // ---------------------------------------------------------------- args
 
@@ -1480,7 +2389,11 @@ internal static class Program
         {
             return null;
         }
-        return node.GetValue<string>();
+        if (node is JsonValue v && v.TryGetValue<string>(out var s))
+        {
+            return s;
+        }
+        throw new ArgException(key + " must be a string");
     }
 
     private static string RequiredStr(JsonObject args, string key) =>
@@ -1506,25 +2419,35 @@ internal static class Program
 
     private static int ParseIntNode(JsonNode node, string key)
     {
-        if (node is JsonValue v && v.TryGetValue<int>(out var i))
+        if (node is not JsonValue v)
+        {
+            throw new ArgException(key + " must be an integer");
+        }
+        if (v.TryGetValue<int>(out var i))
         {
             return i;
         }
-        if (node is JsonValue v2 && v2.TryGetValue<long>(out var l) &&
-            l >= int.MinValue && l <= int.MaxValue)
+        if (v.TryGetValue<long>(out var l))
         {
-            return (int)l;
+            if (l >= int.MinValue && l <= int.MaxValue)
+            {
+                return (int)l;
+            }
+            throw new ArgException(key + " is out of range");
         }
-        if (node is JsonValue v3 && v3.TryGetValue<double>(out var d) &&
-            d >= int.MinValue && d <= int.MaxValue)
+        if (v.TryGetValue<double>(out var d))
         {
-            return (int)Math.Round(d);
+            if (!double.IsFinite(d) || Math.Abs(d - Math.Round(d)) > 0)
+            {
+                throw new ArgException(key + " must be an integer");
+            }
+            if (d < int.MinValue || d > int.MaxValue)
+            {
+                throw new ArgException(key + " is out of range");
+            }
+            return (int)d;
         }
-        if (int.TryParse(node.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
-        {
-            return parsed;
-        }
-        throw new ToolException(key + " must be an integer");
+        throw new ArgException(key + " must be an integer");
     }
 
     private static double DoubleArg(JsonObject args, string key)
@@ -1546,6 +2469,10 @@ internal static class Program
         {
             if (v.TryGetValue<double>(out var d))
             {
+                if (!double.IsFinite(d))
+                {
+                    throw new ArgException(what + " must be a finite number");
+                }
                 return d;
             }
             if (v.TryGetValue<long>(out var l))
@@ -1556,17 +2483,8 @@ internal static class Program
             {
                 return i;
             }
-            if (v.TryGetValue<string>(out var s) &&
-                double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var ds))
-            {
-                return ds;
-            }
         }
-        if (double.TryParse(node.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
-        {
-            return parsed;
-        }
-        throw new ToolException(what + " must be a number");
+        throw new ArgException(what + " must be a number");
     }
 
     private static bool BoolArg(JsonObject args, string key, bool def)
@@ -1575,32 +2493,11 @@ internal static class Program
         {
             return def;
         }
-        if (node is JsonValue v)
+        if (node is JsonValue v && v.TryGetValue<bool>(out var b))
         {
-            if (v.TryGetValue<bool>(out var b))
-            {
-                return b;
-            }
-            if (v.TryGetValue<string>(out var s))
-            {
-                if (bool.TryParse(s, out var bs))
-                {
-                    return bs;
-                }
-                if (s == "1") return true;
-                if (s == "0") return false;
-            }
-            if (v.TryGetValue<int>(out var i))
-            {
-                return i != 0;
-            }
+            return b;
         }
-        var text = node.ToString();
-        if (bool.TryParse(text, out var parsed))
-        {
-            return parsed;
-        }
-        throw new ToolException(key + " must be a boolean");
+        throw new ArgException(key + " must be a boolean");
     }
 
     private static double[,] ParseMatrix2D(JsonNode? valuesNode, out int rows, out int cols)
@@ -1718,10 +2615,37 @@ internal static class Program
         _ => throw new ToolException("save must be save, prompt or discard")
     };
 
-    private static JsonNode Number(double value) =>
+    private static JsonNode? Number(double value) =>
         double.IsFinite(value)
-            ? JsonValue.Create(value)!
-            : JsonValue.Create(value.ToString(CultureInfo.InvariantCulture))!;
+            ? JsonValue.Create(value)
+            : null;
+
+    private static string DescribeException(Exception? ex)
+    {
+        if (ex == null)
+        {
+            return "unknown error";
+        }
+        while (ex is TargetInvocationException tie && tie.InnerException != null)
+        {
+            ex = tie.InnerException;
+        }
+        string hex = "0x" + ex.HResult.ToString("X8", CultureInfo.InvariantCulture);
+        if (ex is COMException)
+        {
+            string message = ex.Message ?? "";
+            if (message.IndexOf(hex, StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                message += " (HRESULT " + hex + ")";
+            }
+            return "COMException: " + message;
+        }
+        if (ex is ArgumentException or FileNotFoundException or IOException)
+        {
+            return ex.GetType().Name + ": " + ex.Message;
+        }
+        return ex.GetType().Name + ": " + ex.Message;
+    }
 
     private static string Json(JsonNode node) => node.ToJsonString(new JsonSerializerOptions { WriteIndented = false });
 
@@ -1743,10 +2667,13 @@ internal static class Program
     }
 
     private const string WorksheetIndexSchema =
-        """{"type":"integer","description":"0-based worksheet index (default 1 if omitted; see mathcad_list_worksheets)"}""";
+        """{"type":"integer","description":"0-based worksheet index (default: active worksheet)"}""";
 
     private const string WorksheetNameSchema =
-        """{"type":"string","description":"worksheet name or full path (case-insensitive alternative to index)"}""";
+        """{"type":"string","description":"worksheet name or full path (default: active worksheet)"}""";
+
+    private const string SaveSchema =
+        """{"type":"string","enum":["save","prompt","discard"],"description":"default discard"}""";
 
     private static string WsSchema(string extraProps = "", string required = "")
     {
@@ -1764,127 +2691,153 @@ internal static class Program
     private static readonly (string name, string description, string schema)[] ToolDefs =
     {
         ("mathcad_status",
-         "Report whether Mathcad Prime is running and, if so, its version, open worksheet count, visibility and active worksheet.",
+         "Report running state, pid, version, worksheet count and active worksheet; each worksheet info carries active.",
          """{"type":"object","properties":{}}"""),
         ("mathcad_launch",
-         "Start Mathcad Prime (GUI) if it is not running, wait for the main window, then attach over COM.",
-         """{"type":"object","properties":{"timeout_seconds":{"type":"integer","description":"seconds to wait for the main window (default 120)"}}}"""),
+         "Start Mathcad if needed and attach via COM in timeout_seconds (default 120); returns {ok, started, version, worksheets}.",
+         """{"type":"object","properties":{"timeout_seconds":{"type":"integer","description":"seconds to wait (default 120)"}}}"""),
         ("mathcad_open",
-         "Open a worksheet (.mcdx/.mctx) or create a new one when path is empty. Linux paths are mapped to Z:\\ automatically.",
+         "Open worksheet (.mcdx/.mctx) or create untitled if path omitted; Linux / -> Z:\\; returns worksheet info incl. active.",
          """{"type":"object","properties":{"path":{"type":"string","description":"worksheet path; omit or empty for a new untitled worksheet"}}}"""),
         ("mathcad_open_ex",
-         "Open a worksheet via OpenEx with WorksheetReadonlyOptions (FileLocationHistoryDisabled, OperationsWithEnabledStateGeneration, RequestToUpdateInputsEnabled, CaseInsensitiveAliasComparisonEnabled).",
+         "Open with OpenEx WorksheetReadonlyOptions (e.g. FileLocationHistoryDisabled); returns worksheet info plus optionResults.",
          """{"type":"object","properties":{"path":{"type":"string","description":"worksheet path; omit or empty for new"},"options":{"type":"object","description":"map of option name to bool/int value"}}}"""),
         ("mathcad_list_worksheets",
-         "List open worksheets with index, name, title, full path, modified/read-only state, working directory, tab name, closing prompt, displayed path and calculation timeout where readable.",
+         "List open worksheets with index, name, title, fullName, modified, readOnly, active and worksheet settings.",
          """{"type":"object","properties":{}}"""),
         ("mathcad_visible",
-         "Get or set Application.Visible (omit visible to read current state).",
+         "Read Application.Visible, or set it when visible is given; returns {ok, visible, changed}.",
          """{"type":"object","properties":{"visible":{"type":"boolean","description":"true to show the Mathcad window, false to hide it"}}}"""),
         ("mathcad_active_worksheet",
-         "Return info about Application.ActiveWorksheet, or a null active when none is active.",
+         "Return info about the active worksheet, or {active:null} when none is active.",
          """{"type":"object","properties":{}}"""),
         ("mathcad_close_all",
-         "Close every open worksheet with the given save option (CloseAll).",
-         """{"type":"object","properties":{"save":{"type":"string","enum":["save","prompt","discard"]}}}"""),
+         "Close all worksheets (save=save|prompt|discard, default discard); returns {ok, closed, remaining}.",
+         """{"type":"object","properties":{"save":""" + SaveSchema + """}}"""),
         ("mathcad_activate",
-         "Bring a worksheet to the front. Address by index or worksheet name/path.",
+         "Bring a worksheet to the front; index/worksheet default to active. Returns {ok}.",
          WsSchema()),
         ("mathcad_close",
-         "Close a worksheet. save = save | prompt | discard (default discard).",
-         WsSchema("\"save\":{\"type\":\"string\",\"enum\":[\"save\",\"prompt\",\"discard\"]}")),
+         "Close worksheet; index/worksheet default active, save defaults discard. Returns {ok, closed}.",
+         WsSchema("\"save\":" + SaveSchema)),
         ("mathcad_save",
-         "Save a worksheet in place.",
+         "Save a worksheet in place; index/worksheet default to active. Returns {ok}.",
          WsSchema()),
         ("mathcad_save_as",
-         "Save a worksheet under a new path (.mcdx or .mctx).",
+         "Save worksheet under path (.mcdx/.mctx); index/worksheet default active. Returns {ok, path}.",
          WsSchema("\"path\":{\"type\":\"string\"}", "path")),
         ("mathcad_recalculate",
-         "Recalculate the whole worksheet (Worksheet.Synchronize).",
+         "Recalculate the worksheet (Synchronize); index/worksheet default active. Returns {ok}.",
          WsSchema()),
         ("mathcad_pause",
-         "Pause calculation of a worksheet.",
+         "Pause worksheet calculation; index/worksheet default active. Returns {ok}.",
          WsSchema()),
         ("mathcad_resume",
-         "Resume calculation of a worksheet.",
+         "Resume worksheet calculation; index/worksheet default active. Returns {ok}.",
          WsSchema()),
         ("mathcad_set_title",
-         "Set the worksheet title.",
+         "Set worksheet title; index/worksheet default active. Returns {ok}.",
          WsSchema("\"title\":{\"type\":\"string\"}", "title")),
         ("mathcad_set_calculation_timeout",
-         "Set Worksheet.DefaultCalculationTimeout (seconds) for default Get/SetValue operations.",
+         "Set DefaultCalculationTimeout (seconds); index/worksheet default active. Returns {ok, seconds}.",
          WsSchema("\"seconds\":{\"type\":\"integer\"}", "seconds")),
         ("mathcad_inputs",
-         "List the input-control aliases defined in a worksheet.",
+         "List input-control aliases; index/worksheet default active. Returns {count, aliases}.",
          WsSchema()),
         ("mathcad_outputs",
-         "List the output-control aliases defined in a worksheet.",
+         "List output-control aliases; index/worksheet default active. Returns {count, aliases}.",
          WsSchema()),
         ("mathcad_set_value",
-         "Set a numeric value (and optional units) on an input control by alias. Needs an Input Control region in the worksheet.",
+         "Set numeric value on an input-control alias (needs Input region); default active. Returns {ok, return_code}.",
          WsSchema("\"alias\":{\"type\":\"string\"},\"value\":{\"type\":\"number\"},\"units\":{\"type\":\"string\"}", "alias,value")),
         ("mathcad_get_value",
-         "Read an output control by alias (OutputGetValue: real / string / matrix, units, error code).",
+         "Read output-control value by alias (needs Output region); default active. Returns real/string/units/error_code.",
          WsSchema("\"alias\":{\"type\":\"string\"}", "alias")),
         ("mathcad_get_value_as",
-         "Read an output control by alias converted to the requested units (OutputGetRealValueAs).",
+         "Read output-control value by alias in units (needs Output region); default active. Returns {units, real, error_code}.",
          WsSchema("\"alias\":{\"type\":\"string\"},\"units\":{\"type\":\"string\"}", "alias,units")),
         ("mathcad_get_input_value",
-         "Read an input control by alias (InputGetValue).",
+         "Read input-control value by alias; default active sheet. Returns real/string/units/error_code.",
          WsSchema("\"alias\":{\"type\":\"string\"}", "alias")),
         ("mathcad_set_string",
-         "Set a string value on an input control by alias.",
+         "Set string value on input-control alias (needs Input region); default active. Returns {ok, return_code}.",
          WsSchema("\"alias\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}", "alias,value")),
         ("mathcad_get_string",
-         "Read an output control string by alias.",
+         "Read output-control string by alias; default active sheet. Returns {value}; null + error when absent.",
          WsSchema("\"alias\":{\"type\":\"string\"}", "alias")),
         ("mathcad_set_sexpr",
-         "Set an S-expression value on an input control by alias.",
+         "Set S-expression on input-control alias (needs Input region); default active. Returns {ok, return_code}.",
          WsSchema("\"alias\":{\"type\":\"string\"},\"expr\":{\"type\":\"string\"}", "alias,expr")),
         ("mathcad_get_sexpr",
-         "Read an output control S-expression by alias.",
+         "Read output-control S-expression by alias; default active sheet. Returns {value}; null + error when absent.",
          WsSchema("\"alias\":{\"type\":\"string\"}", "alias")),
         ("mathcad_set_matrix",
-         "Set a numeric matrix (2D array of values) and optional units on an input control by alias. Needs an Input Control region.",
+         "Set numeric matrix on input-control alias; default active. Returns {ok, return_code, rows, columns, element_errors}.",
          WsSchema("\"alias\":{\"type\":\"string\"},\"values\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}}},\"units\":{\"type\":\"string\"}", "alias,values")),
         ("mathcad_get_matrix",
-         "Read an output control matrix by alias (OutputGetMatrixValue), returned as rows/columns/values JSON array of arrays.",
+         "Read output-control matrix by alias; default active. Returns {rows, columns, values, error_code}.",
          WsSchema("\"alias\":{\"type\":\"string\"}", "alias")),
         ("mathcad_get_input_matrix",
-         "Read an input control matrix by alias (InputGetMatrixValue), returned as rows/columns/values JSON array of arrays.",
+         "Read input-control matrix by alias; default active. Returns {rows, columns, values, error_code}.",
          WsSchema("\"alias\":{\"type\":\"string\"}", "alias")),
         ("mathcad_get_matrix_as",
-         "Read an output control matrix by alias converted to requested units (OutputGetMatrixValueAs).",
+         "Read output-control matrix by alias in units; default active. Returns {rows, columns, values, units}.",
          WsSchema("\"alias\":{\"type\":\"string\"},\"units\":{\"type\":\"string\"}", "alias,units")),
         ("mathcad_set_values",
-         "Batch-set several input controls by alias using ValuesSetter methods (real, string, sexpr or matrix) and SetValues(timeout_seconds); returns per-item return codes.",
-         WsSchema("\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"alias\":{\"type\":\"string\"},\"type\":{\"type\":\"string\",\"enum\":[\"real\",\"string\",\"sexpr\",\"matrix\"]},\"value\":{},\"units\":{\"type\":\"string\"}},\"required\":[\"alias\",\"type\",\"value\"]}},\"timeout_seconds\":{\"type\":\"integer\",\"description\":\"seconds passed to SetValues; -1 waits indefinitely (default -1)\"}", "items")),
+         "Batch-set input controls by alias (real/string/sexpr/matrix), timeout_seconds default 10; returns per-item codes.",
+         WsSchema("\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"alias\":{\"type\":\"string\"},\"type\":{\"type\":\"string\",\"enum\":[\"real\",\"string\",\"sexpr\",\"matrix\"]},\"value\":{},\"units\":{\"type\":\"string\"}},\"required\":[\"alias\",\"type\",\"value\"]}},\"timeout_seconds\":{\"type\":\"integer\",\"description\":\"seconds passed to SetValues (default 10; -1 waits indefinitely)\"}", "items")),
         ("mathcad_subscribe_events",
-         "Register or unregister the IMathcadPrimeEvents2 COM event sink (Application.InitializeEvents2). Events are queued for mathcad_events_poll.",
+         "Register/unregister IMathcadPrimeEvents2 sink; enabled defaults true. Returns {ok, return_code, subscribed, enabled}.",
          """{"type":"object","properties":{"enabled":{"type":"boolean","description":"true to subscribe (default), false to unsubscribe"}}}"""),
         ("mathcad_events_poll",
-         "Drain queued Mathcad events (OnWorksheetModified/Saved/Closed/Renamed/StatesGenerated/StatesGenerating/InputsOutputsSelected/RequestToUpdateInputs/OnExit).",
+         "Drain queued Mathcad events (max default 100). Returns {count, subscribed, pending, dropped, events}.",
          """{"type":"object","properties":{"max":{"type":"integer","description":"maximum events to return (default 100)"}}}"""),
         ("mathcad_mcdx_info",
-         "Read a .mcdx/.mctx package directly with no Mathcad process: zip entries, docProps title/creator, calculation settings, region counts and worksheet dimensions.",
+         "Read a .mcdx/.mctx package with no Mathcad running: entries, core props, calculation settings, region counts.",
          """{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"""),
         ("mathcad_mcdx_regions",
-         "Read mathcad/worksheet.xml from a .mcdx/.mctx and return one entry per region (id, type, label/alias, expression or text content, result refs, geometry).",
+         "Read worksheet.xml regions from a .mcdx/.mctx (id, type, label, content, refs, geometry); no Mathcad needed.",
          """{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"""),
         ("mathcad_mcdx_results",
-         "Read mathcad/result.xml from a .mcdx/.mctx and return cached result values, errors/warnings and trace summaries per result/region reference (also embedded symbolic results).",
+         "Read cached results from a .mcdx/.mctx (values, errors, warnings, traces); no Mathcad needed.",
          """{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"""),
         ("mathcad_quit",
-         "Close every open worksheet with the given save option, then shut Mathcad Prime down. Equivalent to mathcad_kill once the worksheets are dealt with.",
-         """{"type":"object","properties":{"save":{"type":"string","enum":["save","prompt","discard"]}}}"""),
+         "Close all worksheets (save default discard) then quit; never force-kills if a close failed or prompt pending.",
+         """{"type":"object","properties":{"save":""" + SaveSchema + """}}"""),
         ("mathcad_kill",
-         "Force-terminate Mathcad Prime and every process it started. Unsaved work in any open worksheet is lost.",
+         "Force-terminate Mathcad Prime and its process tree; unsaved work is lost. Returns {ok, killed}.",
+         """{"type":"object","properties":{}}"""),
+        ("mathcad_workspace_create",
+         "Create worksheet, save to path (optional) and set title; returns {index, name, fullName, title, active}.",
+         """{"type":"object","properties":{"path":{"type":"string","description":"optional .mcdx/.mctx path to save the new worksheet to"},"title":{"type":"string","description":"optional title; default file name without extension, else Untitled"}}}"""),
+        ("mathcad_help",
+         "Return a short cheat sheet of tools, defaults, active-worksheet addressing and typical workflow.",
          """{"type":"object","properties":{}}"""),
     };
+
+    private static bool IsKnownTool(string name)
+    {
+        foreach (var (toolName, _, _) in ToolDefs)
+        {
+            if (string.Equals(toolName, name, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     private sealed class ToolException : Exception
     {
         public ToolException(string message) : base(message)
+        {
+        }
+    }
+
+    // Wrong argument type/value: reported as JSON-RPC -32602 (audit 1/23/25).
+    private sealed class ArgException : Exception
+    {
+        public ArgException(string message) : base(message)
         {
         }
     }
