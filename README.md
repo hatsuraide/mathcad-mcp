@@ -262,9 +262,10 @@ Claude Desktop uses `"mcpServers": { "mathcad": { "command": "...", "args": [] }
 
 ## Verified end to end (Wine 11.23, Prime 12.0.0.1)
 
-`tools/drive.py` walks the whole surface through stdio (copy
-`/tmp/mcp-test/test.mcdx` to the scratch paths used by the driver). Result of
-the last run (39 tools, 0 failures):
+`tools/drive.py` walks the whole surface through stdio. Point it at any small
+worksheet you can copy around (`MATHCAD_TEST_MCDX=/path/to/test.mcdx`); it
+copies that to scratch files under `/tmp/mcp-test/`. Result of the last run
+(39 tools, 0 failures):
 
 ```
 tools/list              39 tools, all schemas parse
